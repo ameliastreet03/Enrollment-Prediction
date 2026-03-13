@@ -1,0 +1,742 @@
+---
+title: "ITM FINAL Project"
+output:
+  html_document: default
+  pdf_document: default
+date: "2025-12-05"
+---
+
+```{r}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+
+# Extra data cleaning
+library(readxl)
+df <- read_excel("/Users/amelia/Desktop/ITM530/Transfer_Data_boise_Cleaned.xlsx")
+
+# 2. Replace ALL blank cells with NA
+df_clean <- df %>%
+  mutate(across(everything(),
+                ~ na_if(trimws(as.character(.x)), "")))
+
+race_col <- "Race"   # <-- change this to the actual race column name
+
+# 3. Count each race and identify those with total < 50
+race_counts <- df_clean %>%
+  count(.data[[race_col]])
+
+small_races <- race_counts %>%
+  filter(n < 50) %>%
+  pull(!!race_col)
+
+# 4. Collapse small race groups into "Other"
+df_clean <- df_clean %>%
+  mutate(!!race_col := if_else(.data[[race_col]] %in% small_races,
+                               "Other",
+                               .data[[race_col]]))
+
+# 5. (Optional) Check the result
+df_clean %>% count(.data[[race_col]]) %>% arrange(desc(n))
+
+library(dplyr)
+df_clean <- df_clean %>%
+  mutate(
+    # 0/1 indicators for each SERP dimension
+    SERP_Hispanic = case_when(
+      Hispanic == "Yes" ~ 1L,
+      Hispanic == "No"  ~ 0L,
+      TRUE              ~ 0L
+    ),
+    SERP_FirstGen = case_when(
+      `First Generation` == "Yes" ~ 1L,
+      `First Generation` == "No"  ~ 0L,
+      TRUE                        ~ 0L
+    ),
+    SERP_Rural = case_when(
+      `Idaho Rural/Urban` == "Rural" ~ 1L,
+      `Idaho Rural/Urban` == "Urban" ~ 0L,
+      TRUE                           ~ 0L
+    ),
+    SERP_Pell = case_when(
+      `Pell Grant` == "Yes" ~ 1L,
+      `Pell Grant` == "No"  ~ 0L,
+      TRUE                  ~ 0L
+    )
+  ) %>%
+  mutate(
+    # Count how many SERP groups (Hispanic, FirstGen, Rural, Pell)
+    SERP_count = SERP_Hispanic + SERP_FirstGen + SERP_Rural + SERP_Pell,
+
+    # 1 if the student belongs to at least one SERP group
+    SERP_flag = if_else(SERP_count > 0, 1L, 0L)
+  )
+df_clean
+```
+
+
+
+```{r}
+# Load packages
+library(tidyverse)
+library(caret)
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+library(pROC)
+library(nnet)
+library(reshape2)
+
+set.seed(530)  # for reproducibility
+## Correlation heatmap (to see what’s highly correlated)
+# Keep only numeric variables
+num_df <- df_clean %>%
+  select(where(is.numeric)) %>%
+  drop_na()
+
+# Correlation matrix
+cor_mat <- round(cor(num_df), 2)
+
+# Melt for ggplot heatmap
+melted_cor <- melt(cor_mat)
+
+# Heatmap: put this near the beginning of your Rmd
+ggplot(melted_cor, aes(x = Var1, y = Var2, fill = value)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(
+    low = "#2166AC", mid = "white", high = "#B2182B",
+    midpoint = 0, limit = c(-1, 1)
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid = element_blank()
+  ) +
+  labs(
+    title = "Correlation Heatmap of Numeric Predictors",
+    x = "", y = ""
+  )
+threshold <- 0.80
+
+high_cor_pairs <- as.data.frame(as.table(cor_mat)) %>%
+  filter(Var1 != Var2, abs(Freq) > threshold) %>%
+  arrange(desc(abs(Freq)))
+
+high_cor_pairs
+
+```
+
+```{r}
+# Build modeling dataset
+library(forcats)
+
+set.seed(530)
+
+set.seed(530)
+
+model_df <- df_clean %>%
+  mutate(
+    # Target
+    Enrolled = factor(Enrolled),
+
+    # Numeric predictors
+    Age_num    = as.numeric(`Age when app submitted`),
+    HS_GPA     = as.numeric(`HS GPA`),
+    SERP_count = as.numeric(SERP_count),
+
+    # Categorical predictors
+    Race       = factor(Race),
+    Hispanic   = factor(Hispanic),
+    FirstGen   = factor(`First Generation`),
+    RuralUrban = factor(`Idaho Rural/Urban`),
+    Pell_bin = case_when(
+      `Pell Grant` == "Yes" ~ "Yes",
+      `Pell Grant` == "No"  ~ "No",
+      TRUE                  ~ "No"   # Unknown, NA → No
+    ),
+    Pell_bin = factor(Pell_bin),
+
+    SERP_flag = factor(SERP_flag)
+  ) %>%
+  select(
+    Enrolled,
+    Age_num, HS_GPA,
+    Race, Hispanic, FirstGen, RuralUrban, Pell_bin,
+    SERP_flag, SERP_count
+  ) %>%
+  drop_na(Enrolled)
+
+# Make sure order of levels is No, Yes
+model_df$Enrolled <- fct_relevel(model_df$Enrolled, "No", "Yes")
+levels(model_df$Enrolled)
+
+# Make sure Enrolled has "No" then "Yes" (adjust if needed)
+model_df$Enrolled <- fct_relevel(model_df$Enrolled, "No", "Yes")
+
+str(model_df)
+table(model_df$Enrolled)
+
+#Train/split
+set.seed(530)
+train_idx <- createDataPartition(model_df$Enrolled, p = 0.6, list = FALSE)
+
+train_data <- model_df[train_idx, ]
+test_data  <- model_df[-train_idx, ]
+
+table(train_data$Enrolled)
+table(test_data$Enrolled)
+#######balance
+min_n <- train_data %>%
+  count(Enrolled) %>%
+  pull(n) %>%
+  min()
+
+min_n
+
+# Now sample that many from each class
+train_bal <- train_data %>%
+  group_by(Enrolled) %>%
+  slice_sample(n = min_n) %>%
+  ungroup()
+
+table(train_bal$Enrolled)
+
+```
+
+```{r}
+### helper function to evaluate models
+
+eval_model <- function(model_name, obs, pred_class, pred_prob = NULL, positive = "Yes") {
+  cm <- confusionMatrix(pred_class, obs, positive = positive)
+  
+  out <- tibble(
+    Model       = model_name,
+    Accuracy    = cm$overall["Accuracy"],
+    Sensitivity = cm$byClass["Sensitivity"],
+    Specificity = cm$byClass["Specificity"]
+  )
+  
+  if (!is.null(pred_prob)) {
+    roc_obj <- roc(response = obs, predictor = pred_prob, levels = rev(levels(obs)))
+    out$AUC <- as.numeric(auc(roc_obj))
+  } else {
+    out$AUC <- NA_real_
+  }
+  
+  out
+}
+```
+
+```{r}
+#### Logistic regression
+logit_fit <- glm(
+  Enrolled ~ Age_num + HS_GPA + Transfer_GPA +
+    Race + Hispanic + FirstGen + RuralUrban +
+    Pell_bin + SERP_count,
+  family = binomial,
+  data = train_bal
+)
+
+summary(logit_fit)
+# Predicted probability of Enrolled = "Yes"
+logit_prob <- predict(logit_fit, newdata = test_data, type = "response")
+
+# Class predictions
+logit_class_char <- if_else(logit_prob > 0.5, "Yes", "No")
+logit_pred <- factor(logit_class_char, levels = levels(test_data$Enrolled))
+
+table(logit_pred)
+
+logit_results <- eval_model(
+  model_name = "Logistic Regression (balanced)",
+  obs        = test_data$Enrolled,
+  pred_class = logit_pred,
+  pred_prob  = logit_prob,
+  positive   = "Yes"
+)
+
+logit_results
+```
+
+```{r}
+### Decision tree
+# Fit tree (use train_bal so classes are balanced)
+tree_fit <- rpart(
+  Enrolled ~ Age_num + HS_GPA + Race + Hispanic + FirstGen +
+    RuralUrban + Pell_bin + SERP_flag + SERP_count,
+  data = train_bal,
+  method = "class",
+  control = rpart.control(cp = 0.001)   # more flexible tree
+)
+
+# Plot tree
+rpaxrt.plot(tree_fit, main = "Decision Tree")
+
+$# Predict
+tree_pred_class <- predict(tree_fit, newdata = test_data, type = "class")
+tree_pred_prob  <- predict(tree_fit, newdata = test_data, type = "prob")[, "Yes"]
+
+# Evaluate
+tree_results <- eval_model(
+  model_name = "Decision Tree (balanced)",
+  obs        = test_data$Enrolled,
+  pred_class = tree_pred_class,
+  pred_prob  = tree_pred_prob
+)
+
+tree_results
+```
+
+
+```{r}
+set.seed(530)
+train_bal_rf <- train_bal %>%
+  drop_na(
+    Age_num, HS_GPA, Race, Hispanic, FirstGen,
+    RuralUrban, Pell_bin, SERP_flag, SERP_count
+  )
+sapply(train_bal_rf, function(x) sum(is.na(x)))
+rf_fit <- randomForest(
+  Enrolled ~ Age_num + HS_GPA + Race + Hispanic + FirstGen +
+    RuralUrban + Pell_bin + SERP_flag + SERP_count,
+  data = train_bal_rf,
+  ntree = 500,
+  mtry  = 3,
+  importance = TRUE
+)
+test_data_rf <- test_data %>%
+  drop_na(
+    Age_num, HS_GPA, Race, Hispanic, FirstGen,
+    RuralUrban, Pell_bin, SERP_flag, SERP_count
+  )
+# Predict
+rf_pred_class <- predict(rf_fit, newdata = test_data_rf, type = "class")
+rf_pred_prob  <- predict(rf_fit, newdata = test_data_rf, type = "prob")[, "Yes"]
+
+# Evaluate
+rf_results <- eval_model(
+  "Random Forest (balanced)",
+  obs        = test_data_rf$Enrolled,
+  pred_class = rf_pred_class,
+  pred_prob  = rf_pred_prob
+)
+
+rf_results
+
+# Variable importance plot
+varImpPlot(rf_fit)
+```
+
+```{r}
+###Neural Network
+library(neuralnet)
+
+# 1. Start from NA-free training data
+nn_train <- train_bal_rf %>%
+  mutate(
+    Enrolled_num = if_else(Enrolled == "Yes", 1, 0),
+    Race       = as.numeric(Race),
+    Hispanic   = as.numeric(Hispanic),
+    FirstGen   = as.numeric(FirstGen),
+    RuralUrban = as.numeric(RuralUrban),
+    Pell_bin   = as.numeric(Pell_bin),
+    SERP_flag  = as.numeric(SERP_flag)
+  ) %>%
+  select(
+    Enrolled_num,
+    Age_num, HS_GPA, Race, Hispanic,
+    FirstGen, RuralUrban, Pell_bin,
+    SERP_flag, SERP_count
+  )
+
+# 2. Scale numeric predictors (neural nets like scaled inputs)
+num_cols <- setdiff(names(nn_train), "Enrolled_num")
+
+nn_train_scaled <- nn_train
+nn_train_scaled[num_cols] <- scale(nn_train_scaled[num_cols])
+
+# Just to be safe: drop any NA created by scaling (should be none)
+nn_train_scaled <- nn_train_scaled %>% drop_na()
+
+str(nn_train_scaled)
+###
+nn_fit <- neuralnet(
+  Enrolled_num ~ .,
+  data = nn_train_scaled,
+  hidden = c(6, 4),      # two hidden layers: 6 and 4 nodes
+  linear.output = FALSE,
+  stepmax = 1e6
+)
+plot(nn_fit, rep = "best")
+
+# Build numeric/factor structure first
+nn_test <- test_data_rf %>%
+  mutate(
+    Race       = as.numeric(Race),
+    Hispanic   = as.numeric(Hispanic),
+    FirstGen   = as.numeric(FirstGen),
+    RuralUrban = as.numeric(RuralUrban),
+    Pell_bin   = as.numeric(Pell_bin),
+    SERP_flag  = as.numeric(SERP_flag)
+  ) %>%
+  select(
+    Age_num, HS_GPA, Race, Hispanic,
+    FirstGen, RuralUrban, Pell_bin,
+    SERP_flag, SERP_count
+  )
+
+# Apply the same scaling (use training means/SDs)
+# Easiest way in base R: recompute scale jointly and trust that distribution is similar
+nn_test_scaled <- nn_test
+nn_test_scaled[] <- scale(nn_test_scaled[])
+# Compute raw probabilities
+nn_raw <- compute(nn_fit, nn_test_scaled)$net.result
+nn_prob <- as.numeric(nn_raw)
+
+# Turn into Yes/No
+nn_class_char <- if_else(nn_prob > 0.5, "Yes", "No")
+nn_pred <- factor(nn_class_char, levels = levels(test_data_rf$Enrolled))
+#
+nn_results <- eval_model(
+  model_name = "Neural Network (balanced, scaled)",
+  obs        = test_data_rf$Enrolled,
+  pred_class = nn_pred,
+  pred_prob  = nn_prob,
+  positive   = "Yes"
+)
+
+nn_results
+
+```
+
+```{r}
+# Full (ENTER) Linear Probability Model
+# For training
+train_bal_rf_lm <- train_bal_rf %>%
+  mutate(Enrolled_num = if_else(Enrolled == "Yes", 1, 0))
+
+# For testing
+test_data_rf_lm <- test_data_rf %>%
+  mutate(Enrolled_num = if_else(Enrolled == "Yes", 1, 0))
+lm_enter <- lm(
+  Enrolled_num ~ Age_num + HS_GPA + Race + Hispanic + FirstGen +
+    RuralUrban + Pell_bin + SERP_flag + SERP_count,
+  data = train_bal_rf_lm
+)
+
+summary(lm_enter)
+# Predicted probabilities (can be <0 or >1, it's an LPM)
+lm_enter_prob <- predict(lm_enter, newdata = test_data_rf_lm)
+
+# Clip to [0,1] just to be safe
+lm_enter_prob_clipped <- pmin(pmax(lm_enter_prob, 0), 1)
+
+# Turn into Yes/No with 0.5 cutoff
+lm_enter_class_char <- if_else(lm_enter_prob_clipped > 0.5, "Yes", "No")
+lm_enter_pred <- factor(lm_enter_class_char, levels = levels(test_data_rf$Enrolled))
+
+# Use your eval_model helper
+lm_enter_results <- eval_model(
+  model_name = "Linear Regression (ENTER, LPM)",
+  obs        = test_data_rf$Enrolled,
+  pred_class = lm_enter_pred,
+  pred_prob  = lm_enter_prob_clipped,
+  positive   = "Yes"
+)
+
+lm_enter_results
+###
+# Null model (only intercept)
+lm_null <- lm(
+  Enrolled_num ~ 1,
+  data = train_bal_rf_lm
+)
+
+# Full model scope
+lm_full <- lm(
+  Enrolled_num ~ Age_num + HS_GPA + Race + Hispanic + FirstGen +
+    RuralUrban + Pell_bin + SERP_flag + SERP_count,
+  data = train_bal_rf_lm
+)
+
+# Stepwise (both directions)
+lm_step <- step(
+  lm_null,
+  scope = formula(lm_full),
+  direction = "both",
+  trace = FALSE
+)
+
+summary(lm_step)
+
+lm_step_prob <- predict(lm_step, newdata = test_data_rf_lm)
+lm_step_prob_clipped <- pmin(pmax(lm_step_prob, 0), 1)
+
+lm_step_class_char <- if_else(lm_step_prob_clipped > 0.5, "Yes", "No")
+lm_step_pred <- factor(lm_step_class_char, levels = levels(test_data_rf$Enrolled))
+
+lm_step_results <- eval_model(
+  model_name = "Linear Regression (Stepwise, LPM)",
+  obs        = test_data_rf$Enrolled,
+  pred_class = lm_step_pred,
+  pred_prob  = lm_step_prob_clipped,
+  positive   = "Yes"
+)
+
+lm_step_results
+
+
+```
+
+```{r}
+library(rpart)
+library(rpart.plot)
+
+tree_fit <- rpart(
+  Enrolled ~ Age_num + HS_GPA + Race + Hispanic + FirstGen +
+    RuralUrban + Pell_bin + SERP_flag + SERP_count,
+  data = train_bal_rf,
+  method = "class",
+  control = rpart.control(cp = 0.001, minsplit = 50)
+)
+
+# CP table: shows how pruning affects error
+printcp(tree_fit)
+plotcp(tree_fit)
+
+# cp that minimizes cross-validated error
+best_cp <- tree_fit$cptable[which.min(tree_fit$cptable[,"xerror"]), "CP"]
+best_cp
+
+tree_pruned <- prune(tree_fit, cp = best_cp)
+
+# Full tree
+rpart.plot(tree_fit, main = "Decision Tree (Full)")
+
+# Pruned tree
+rpart.plot(tree_pruned, main = "Decision Tree (Pruned)")
+```
+
+```{r}
+tree_full_pred_class <- predict(tree_fit, newdata = test_data_rf, type = "class")
+tree_full_pred_prob  <- predict(tree_fit, newdata = test_data_rf, type = "prob")[, "Yes"]
+
+tree_full_results <- eval_model(
+  model_name = "Decision Tree (Full)",
+  obs        = test_data_rf$Enrolled,
+  pred_class = tree_full_pred_class,
+  pred_prob  = tree_full_pred_prob,
+  positive   = "Yes"
+)
+
+tree_full_results
+
+tree_pruned_pred_class <- predict(tree_pruned, newdata = test_data_rf, type = "class")
+tree_pruned_pred_prob  <- predict(tree_pruned, newdata = test_data_rf, type = "prob")[, "Yes"]
+
+tree_pruned_results <- eval_model(
+  model_name = "Decision Tree (Pruned)",
+  obs        = test_data_rf$Enrolled,
+  pred_class = tree_pruned_pred_class,
+  pred_prob  = tree_pruned_pred_prob,
+  positive   = "Yes"
+)
+
+tree_pruned_results
+
+# Plot variable importance (Mean Decrease in Gini, etc.)
+varImpPlot(rf_fit, main = "Random Forest Variable Importance")
+
+rf_importance <- importance(rf_fit) %>% as.data.frame()
+rf_importance
+# Complexity parameter plot – great slide visual
+plotcp(tree_fit, main = "Decision Tree Complexity vs Error")
+
+rpart.plot(tree_fit, main = "Decision Tree (Full)")
+rpart.plot(tree_pruned, main = "Decision Tree (Pruned)")
+
+all_results <- bind_rows(
+  logit_results,
+  lm_enter_results,
+  lm_step_results,
+  tree_full_results,
+  tree_pruned_results,
+  rf_results,
+  nn_results  # if available
+)
+
+all_results |> mutate(across(where(is.numeric), round, 3))
+
+```
+
+
+
+
+
+```{r}
+library(caret)
+
+# Confusion matrix comparing predictions vs. actual
+cm_logit <- confusionMatrix(
+  data      = logit_pred,          # predicted class ("Yes"/"No")
+  reference = test_data$Enrolled,  # actual class
+  positive  = "Yes"
+)
+
+cm_logit
+######
+logit_prob <- predict(logit_fit, newdata = test_data, type = "response")
+
+logit_pred <- factor(
+  ifelse(logit_prob > 0.5, "Yes", "No"),
+  levels = c("No", "Yes")
+)
+
+confusionMatrix(logit_pred, test_data$Enrolled, positive = "Yes")
+######
+make_cm <- function(pred_prob, actual, threshold = 0.5) {
+  pred_class <- factor(
+    ifelse(pred_prob > threshold, "Yes", "No"),
+    levels = c("No", "Yes")
+  )
+  
+  confusionMatrix(pred_class, actual, positive = "Yes")
+}
+
+#######
+rf_prob <- predict(rf_fit, newdata = test_data_rf, type = "prob")[, "Yes"]
+
+make_cm(rf_prob, test_data_rf$Enrolled)
+
+####Visual
+library(tidyverse)
+library(ggcorrplot)
+cm_logit_df <- as.data.frame(cm_logit$table)
+
+cm_logit_df <- cm_logit_df %>%
+  mutate(
+    Reference  = factor(Reference,  levels = c("No","Yes")),
+    Prediction = factor(Prediction, levels = c("No","Yes")),
+    label = paste0(Freq)
+  )
+
+ggplot(cm_logit_df, aes(x = Reference, y = Prediction, fill = Freq)) +
+  geom_tile(color = "white", linewidth = 1.2) +
+  geom_text(aes(label = label), fontface = "bold", size = 6) +
+  scale_fill_gradient(low = "#FFE6E6", high = "#B22222") +
+  labs(
+    title = "Confusion Matrix – Logistic Regression",
+    x = "Actual Enrollment",
+    y = "Predicted Enrollment",
+    fill = "Count"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title   = element_text(face = "bold", hjust = 0.5),
+    panel.grid   = element_blank(),
+    axis.title.x = element_text(margin = ggplot2::margin(t = 12)),
+    axis.title.y = element_text(margin = ggplot2::margin(r = 12))
+  )
+```
+
+
+```{r cars}
+library(rpart)
+library(rpart.plot)
+
+tree_simple <- rpart(
+  Enrolled ~ SERP_count + Pell_bin + HS_GPA + Age_num + RuralUrban,
+  data = train_data,
+  method = "class",
+  control = rpart.control(
+    maxdepth = 3,     # key for readability
+    minsplit = 50,    # prevents tiny leaves
+    cp = 0.01         # regularization
+  )
+)
+rpart.plot(
+  tree_simple,
+  type = 3,           # split labels on branches
+  extra = 104,        # prob + % of obs
+  fallen.leaves = TRUE,
+  box.palette = "RdYlGn",
+  branch.lty = 3,
+  shadow.col = "gray",
+  main = "Decision Tree (Readable, Pruned)"
+)
+
+tree_policy <- rpart(
+  Enrolled ~ SERP_count + Pell_bin + HS_GPA,
+  data = train_data,
+  method = "class",
+  control = rpart.control(maxdepth = 2, cp = 0.02)
+)
+
+rpart.plot(
+  tree_policy,
+  type = 3,
+  extra = 104,
+  fallen.leaves = TRUE,
+  main = "Decision Tree (Policy-Focused)"
+)
+
+###### With Transfer GPA
+library(dplyr)
+
+train_data <- df_clean %>%
+  transmute(
+    Enrolled    = Enrolled,
+    Age_num     = as.numeric(`Age when app submitted`),
+    HS_GPA      = as.numeric(`HS GPA`),
+    Transfer_GPA = as.numeric(`Transfer Calc GPA`),
+
+    Race        = as.factor(Race),
+    Hispanic    = as.factor(Hispanic),
+    FirstGen    = as.factor(`First Generation`),
+    RuralUrban  = as.factor(`Idaho Rural/Urban`),
+    Pell_bin    = as.factor(`Pell Grant`),
+
+    SERP_flag   = as.integer(SERP_flag),
+    SERP_count  = as.integer(SERP_count),
+
+    Enrolled_num = if_else(Enrolled == "Yes", 1L, 0L)
+  )
+
+train_data %>%
+  filter(Transfer_GPA > 5 | Transfer_GPA < 0) %>%
+  select(Transfer_GPA, Enrolled, Age_num, HS_GPA, Race, Pell_bin, RuralUrban) %>%
+  arrange(desc(Transfer_GPA))
+
+train_data <- train_data %>%
+  mutate(Transfer_GPA = if_else(Transfer_GPA > 4.0 | Transfer_GPA < 0, NA_real_, Transfer_GPA))
+
+##
+# 60/40 split (from updated train_data)
+set.seed(530)
+idx <- sample.int(nrow(train_data), size = floor(0.60 * nrow(train_data)))
+train_set <- train_data[idx, ]
+test_set  <- train_data[-idx, ]
+
+# balance training set
+set.seed(530)
+n_min <- min(table(train_set$Enrolled))
+
+train_bal <- train_set %>%
+  group_by(Enrolled) %>%
+  slice_sample(n = n_min) %>%
+  ungroup()
+
+# confirm Transfer_GPA is present now
+logit_fit <- glm(
+  Enrolled_num ~ Age_num + HS_GPA + Transfer_GPA +
+    Race + Hispanic + FirstGen + RuralUrban +
+    Pell_bin + SERP_count,
+  family = binomial,
+  data = train_bal
+)
+
+summary(logit_fit)
+
+
+
+```
+
